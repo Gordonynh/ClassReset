@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
@@ -34,6 +36,7 @@ internal sealed class ClassResetService : IHostedService
 
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly DesktopLayoutService _desktop;
+    private readonly string _historyPath;
 
     private ILessonsService? _lessons;
     private IProfileService? _profiles;
@@ -95,6 +98,8 @@ internal sealed class ClassResetService : IHostedService
     public ClassResetService(string pluginConfigFolder)
     {
         _desktop = new DesktopLayoutService(pluginConfigFolder);
+        _historyPath = Path.Combine(pluginConfigFolder, "执行记录.json");
+        LoadHistory();
     }
 
     /// <summary>桌面布局服务，设置页要用。</summary>
@@ -110,6 +115,10 @@ internal sealed class ClassResetService : IHostedService
     {
         _lessons = IAppHost.GetService<ILessonsService>();
         _profiles = IAppHost.GetService<IProfileService>();
+
+        // 外部触发链接（classisland://plugins/classreset/...）。
+        // 注册失败只记一笔，不影响插件本体。
+        new ExternalTriggerService(this).Register();
 
         // 这个 Tick 跑在 Avalonia 的 DispatcherTimer 上。抛出去会被 ClassIsland 的
         // 全局异常处理接住，然后 DiagnosticService.DisableCorruptPlugins() 会按堆栈里的
@@ -142,10 +151,47 @@ internal sealed class ClassResetService : IHostedService
 
     #region 触发判断
 
+    /// <summary>现在是不是免打扰时段。只在自动流程里问，手动入口不查。</summary>
+    /// <remarks>
+    /// 留了「到点自动结束」和「手动关掉」两条路：
+    /// 到点自动结束避免老师考完试忘记关，手动关掉应对考试提前结束。
+    /// 跨零点时用 <see cref="ResetSettings.QuietUntilDate"/> 记住设的是哪一天。
+    /// </remarks>
+    public static bool IsQuietNow(ResetSettings settings)
+    {
+        if (!settings.QuietModeEnabled)
+        {
+            return false;
+        }
+
+        if (ResetSettings.ParseTimePoint(settings.QuietUntil) is not { } until)
+        {
+            // 没填时刻：只能手动关。
+            return true;
+        }
+
+        var now = DateTime.Now;
+        var targetDate = settings.QuietUntilDate == DateTime.MinValue ? now.Date : settings.QuietUntilDate.Date;
+        var target = targetDate.Add(until);
+        if (target <= now)
+        {
+            return false;
+        }
+
+        // 日期是昨天却还没到点（理论上不会，除非改了系统时间），也当结束。
+        return target.Date >= now.Date;
+    }
+
     private void Tick()
     {
         var settings = ResetSettings.Current;
         if (_lessons is null || _busy)
+        {
+            return;
+        }
+
+        // 考试 / 免打扰：自动流程整个停掉，手动执行不受影响。
+        if (IsQuietNow(settings))
         {
             return;
         }
@@ -225,16 +271,16 @@ internal sealed class ClassResetService : IHostedService
         var instant = MatchesSubject(settings.InstantResetSubjects, prevSubject);
         _resetRetries = 0;
         AskThenReset(settings, instant ? $"{prevSubject} 下课，直接重置" : "即将还原系统",
-            instant ? 0 : settings.CountdownSeconds);
+            instant ? 0 : settings.CountdownSeconds, prevSubject);
     }
 
     /// <summary>弹复原倒计时。被取消就按设置排一次重试。</summary>
-    private void AskThenReset(ResetSettings settings, string title, int seconds)
+    private void AskThenReset(ResetSettings settings, string title, int seconds, string? subject = null)
     {
         _flow = Flow.Reset;
         Dispatcher.UIThread.Post(() =>
             ResetOverlayWindow.Show(title, seconds, "点击屏幕以取消",
-                onConfirmed: overlay => RunReset(settings, overlay, dryRun: false, thenShutdown: false),
+                onConfirmed: overlay => RunReset(settings, overlay, dryRun: false, thenShutdown: false, subject),
                 onCancelled: () => OnCancelled(Flow.Reset, settings)));
     }
 
@@ -480,8 +526,15 @@ internal sealed class ClassResetService : IHostedService
         var windows = WindowScanner.Enumerate();
         if (windows.Count > 0)
         {
+            // 白名单程序要一直开着，就不能因为它占着一个窗口而反复弹复原提示。
+            // 这一步必须放在关键词判定之前——批注软件的标题里也可能带着 WPS 这种词。
+            var whiteList = ProcessWhitelistEntry.ParseAll(settings.ProcessWhitelist);
+            var actionable = windows
+                .Where(w => !ProcessGuard.IsWhitelistedWindow(w, whiteList, out _))
+                .ToList();
+
             // 关键词命中的单独列出来，让人一眼知道是什么留在屏幕上。
-            var hits = windows
+            var hits = actionable
                 .Where(w => settings.AlwaysTriggerKeywords.Any(k =>
                     !string.IsNullOrWhiteSpace(k) &&
                     (w.Title.Contains(k, StringComparison.OrdinalIgnoreCase) ||
@@ -494,9 +547,9 @@ internal sealed class ClassResetService : IHostedService
             {
                 reasons.Add($"{string.Join("、", hits)} 还开着");
             }
-            else if (settings.TriggerOnOpenWindows)
+            else if (settings.TriggerOnOpenWindows && actionable.Count > 0)
             {
-                reasons.Add($"{windows.Count} 个窗口没关");
+                reasons.Add($"{actionable.Count} 个窗口没关");
             }
         }
 
@@ -511,7 +564,16 @@ internal sealed class ClassResetService : IHostedService
 
         if (settings.TriggerOnRemovableDrive)
         {
-            var drives = UsbEjector.FindRemovableDrives();
+            // 白名单里的盘也算「不用管」，否则老师的盘插着就永远触发复原。
+            var rules = UsbWhitelistEntry.ParseAll(settings.UsbWhitelist);
+            var drives = UsbEjector.FindRemovableDrives().Where(drive =>
+            {
+                var serial = rules.Any(x => x.Mode != UsbWhitelistEntry.MatchMode.Label &&
+                                            x.Mode != UsbWhitelistEntry.MatchMode.Drive)
+                    ? UsbEjector.VolumeSerial(drive)
+                    : string.Empty;
+                return !rules.Any(x => x.Matches(drive, serial));
+            }).ToList();
             if (drives.Count > 0)
             {
                 reasons.Add($"{drives.Count} 个 U 盘没弹出");
@@ -604,7 +666,8 @@ internal sealed class ClassResetService : IHostedService
 
         ResetOverlayWindow.Show("即将重置并关机", Math.Max(3, settings.CountdownSeconds),
             "点击屏幕以取消",
-            onConfirmed: overlay => RunReset(settings, overlay, dryRun: false, thenShutdown: true),
+            onConfirmed: overlay => RunReset(settings, overlay, dryRun: false, thenShutdown: true,
+                CurrentPreviousSubject),
             onCancelled: () => OnCancelled(Flow.Shutdown, settings));
     }
 
@@ -683,7 +746,7 @@ internal sealed class ClassResetService : IHostedService
         CloseTaskbarApps = true,
         ForceKillIfNotClosed = true,
         GraceMilliseconds = 1000,
-        NeverCloseProcesses = source.NeverCloseProcesses
+        ProcessWhitelist = source.ProcessWhitelist
     };
 
     /// <summary>
@@ -728,7 +791,7 @@ internal sealed class ClassResetService : IHostedService
     /// 所以这里只在后台做事，每一步的结果再 Post 回 UI 线程更新。
     /// </remarks>
     private void RunReset(ResetSettings settings, ResetOverlayWindow overlay,
-        bool dryRun, bool thenShutdown)
+        bool dryRun, bool thenShutdown, string? subject = null)
     {
         if (_busy)
         {
@@ -739,13 +802,27 @@ internal sealed class ClassResetService : IHostedService
 
         _busy = true;
 
-        var steps = new List<(string Name, bool Enabled)>
+        // 科目定制：命中规则时只做规则里列的步骤，没列的按「跳过」处理。
+        // 没命中规则时完全按全局开关走，老配置行为不变。
+        var rule = SubjectActionEntry.Find(settings.SubjectActionRules, subject);
+        var allowed = rule?.Actions;
+        var steps = new List<(string Name, bool Enabled, ResetActionKind Kind)>
         {
-            ("关闭程序", settings.CloseTaskbarApps),
-            ("弹出 U 盘", settings.EjectRemovableDrives),
-            ("清理桌面", settings.RecycleNewDesktopItems),
-            ("恢复图标位置", settings.RestoreIconPositions)
+            ("关闭程序", settings.CloseTaskbarApps, ResetActionKind.CloseApps),
+            ("弹出 U 盘", settings.EjectRemovableDrives, ResetActionKind.EjectDrives),
+            ("清理桌面", settings.RecycleNewDesktopItems, ResetActionKind.CleanDesktop),
+            ("补齐缺失图标", settings.RestoreMissingDesktopItems, ResetActionKind.RestoreMissing),
+            ("恢复图标位置", settings.RestoreIconPositions, ResetActionKind.RestoreIcons)
         };
+        if (allowed is not null)
+        {
+            steps = steps.Select(x => (x.Name, x.Enabled && allowed.Contains(x.Kind), x.Kind)).ToList();
+        }
+
+        if (rule is not null)
+        {
+            Record($"{subject} 按科目规则执行：{rule}");
+        }
 
         overlay.BeginExecution(steps.Select(x => x.Name).ToList());
         for (var i = 0; i < steps.Count; i++)
@@ -767,7 +844,8 @@ internal sealed class ClassResetService : IHostedService
             RunStep(overlay, 0, steps[0].Enabled, actions, () => CloseApps(settings, dryRun));
             RunStep(overlay, 1, steps[1].Enabled, actions, () => EjectDrives(dryRun));
             RunStep(overlay, 2, steps[2].Enabled, actions, () => CleanDesktop(settings, dryRun));
-            RunStep(overlay, 3, steps[3].Enabled, actions, () => RestoreIcons(settings, dryRun));
+            RunStep(overlay, 3, steps[3].Enabled, actions, () => RestoreMissingItems(settings, dryRun));
+            RunStep(overlay, 4, steps[4].Enabled, actions, () => RestoreIcons(settings, dryRun));
         }).ContinueWith(_ => Dispatcher.UIThread.Post(() =>
         {
             _busy = false;
@@ -864,13 +942,32 @@ internal sealed class ClassResetService : IHostedService
 
     private static string EjectDrives(bool dryRun)
     {
-        if (dryRun)
+        // 白名单里的盘不弹。老师的备课 U 盘插着不拿走时，不该每节课都被弹掉。
+        // 按设置里的规则过滤，最多只读一次卷序列号。
+        var rules = UsbWhitelistEntry.ParseAll(ResetSettings.Current.UsbWhitelist);
+        var candidates = new List<(DriveInfo Drive, string Serial)>();
+        foreach (var drive in UsbEjector.FindRemovableDrives())
         {
-            var found = UsbEjector.FindRemovableDrives();
-            return found.Count == 0 ? string.Empty : $"将弹出 {string.Join("、", found)}";
+            var serial = rules.Any(x => x.Mode == UsbWhitelistEntry.MatchMode.Serial ||
+                                        x.Mode == UsbWhitelistEntry.MatchMode.Any)
+                ? UsbEjector.VolumeSerial(drive)
+                : string.Empty;
+            if (rules.Any(x => x.Matches(drive, serial)))
+            {
+                continue;
+            }
+
+            candidates.Add((drive, serial));
         }
 
-        var results = UsbEjector.EjectAll();
+        if (dryRun)
+        {
+            return candidates.Count == 0
+                ? string.Empty
+                : $"将弹出 {string.Join("、", candidates.Select(x => x.Drive))}";
+        }
+
+        var results = candidates.Select(x => UsbEjector.Eject(x.Drive)).ToList();
         var parts = new List<string>();
         var ok = results.Where(x => x.Success).Select(x => x.Drive).ToList();
         if (ok.Count > 0)
@@ -899,8 +996,8 @@ internal sealed class ClassResetService : IHostedService
         }
 
         // Restore 里同时做「清新增」和「摆图标」，这里只要清新增那部分，
-        // 所以临时把图标那一项关掉；下一步再单独做图标。
-        var onlyRecycle = CloneWithout(settings, recycle: true, icons: false);
+        // 所以临时把图标那一项关掉；后面的步骤再单独补齐和摆位。
+        var onlyRecycle = CloneWithout(settings, recycle: true, restoreMissing: false, icons: false);
         var actions = _desktop.Restore(onlyRecycle);
         var text = string.Join("，", actions);
         if (!string.IsNullOrEmpty(_desktop.LastSafetyBlock))
@@ -908,6 +1005,46 @@ internal sealed class ClassResetService : IHostedService
             // 安全闸拦下来的时候一定要说出来，不然表现就是「点了没反应」。
             text = string.IsNullOrEmpty(text)
                 ? $"未删除：{_desktop.LastSafetyBlock}"
+                : $"{text}（{_desktop.LastSafetyBlock}）";
+        }
+
+        return text;
+    }
+
+    /// <summary>
+    /// 用录基线时做的备份，把被删掉的桌面项目放回去。
+    /// </summary>
+    /// <remarks>
+    /// 放在「清理桌面」之后、「恢复图标位置」之前：先把新增的清掉、
+    /// 缺的补回来，最后才按基线摆位置，否则刚补回来的图标没有位置可摆。
+    /// </remarks>
+    private string RestoreMissingItems(ResetSettings settings, bool dryRun)
+    {
+        if (!_desktop.HasBaseline)
+        {
+            return "未录入基线，跳过";
+        }
+
+        if (dryRun)
+        {
+            var missing = _desktop.Compare().Missing.Count;
+            if (missing == 0)
+            {
+                return "无缺失项目";
+            }
+
+            return _desktop.BackupCount == 0
+                ? $"发现 {missing} 项缺失，但没有备份，无法补齐"
+                : $"将补齐 {missing} 项（备份目录 {_desktop.BackupCount} 项）";
+        }
+
+        var onlyMissing = CloneWithout(settings, recycle: false, restoreMissing: true, icons: false);
+        var actions = _desktop.RestoreMissing(onlyMissing);
+        var text = string.Join("，", actions);
+        if (!string.IsNullOrEmpty(_desktop.LastSafetyBlock))
+        {
+            text = string.IsNullOrEmpty(text)
+                ? $"未补齐：{_desktop.LastSafetyBlock}"
                 : $"{text}（{_desktop.LastSafetyBlock}）";
         }
 
@@ -927,7 +1064,7 @@ internal sealed class ClassResetService : IHostedService
             return moved == 0 ? "图标位置无变化" : $"将恢复 {moved} 个图标";
         }
 
-        var onlyIcons = CloneWithout(settings, recycle: false, icons: true);
+        var onlyIcons = CloneWithout(settings, recycle: false, restoreMissing: false, icons: true);
         return string.Join("，", _desktop.Restore(onlyIcons));
     }
 
@@ -936,33 +1073,112 @@ internal sealed class ClassResetService : IHostedService
     /// </summary>
     /// <remarks>
     /// <see cref="DesktopLayoutService.Restore"/> 是「清新增 + 摆图标」一起做的，
-    /// 但进度表要分成两步显示，所以这里各调一次、每次只开一项。
+    /// 补齐缺失则是另一条路径，但进度表要分开显示，所以这里各调一次、每次只开一项。
     /// 不直接改 <see cref="ResetSettings.Current"/>——那是用户的设置，改了会落盘。
     /// </remarks>
-    private static ResetSettings CloneWithout(ResetSettings source, bool recycle, bool icons) => new()
+    private static ResetSettings CloneWithout(ResetSettings source, bool recycle, bool restoreMissing, bool icons) => new()
     {
         RecycleNewDesktopItems = recycle && source.RecycleNewDesktopItems,
         RecycleNewDesktopFolders = source.RecycleNewDesktopFolders,
         MaxRecycleItems = source.MaxRecycleItems,
-        // 漏掉这一项的话，删除方式在这条路径上会悄悄退回默认值。
-        DeleteWithoutRecycleBin = source.DeleteWithoutRecycleBin,
+        // 漏掉这些的话，清理方式在这条路径上会悄悄退回默认值。
+        CleanMode = source.CleanMode,
+        DesktopTrashFolder = source.DesktopTrashFolder,
+        RestoreMissingDesktopItems = restoreMissing && source.RestoreMissingDesktopItems,
         RestoreIconPositions = icons && source.RestoreIconPositions
     };
+
+    /// <summary>供插件内部组件写一条执行记录。和设置页那些入口共用同一份历史。</summary>
+    internal void RecordExternal(string what) => Record(what);
 
     private void Record(string what)
     {
         History.Insert(0, new ResetReport(DateTime.Now, [what]));
-        while (History.Count > 20)
+        while (History.Count > 100)
         {
             History.RemoveAt(History.Count - 1);
         }
 
+        SaveHistory();
         StateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>启动时读回执行记录；文件坏了就当没有，不让插件起不来。</summary>
+    private void LoadHistory()
+    {
+        try
+        {
+            if (!File.Exists(_historyPath))
+            {
+                return;
+            }
+
+            if (JsonSerializer.Deserialize<List<ResetReport>>(File.ReadAllText(_historyPath)) is { } loaded)
+            {
+                History.Clear();
+                foreach (var report in loaded.Take(100))
+                {
+                    if (report.At != default && report.Actions is { Count: > 0 })
+                    {
+                        History.Add(report);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // 记录坏了就从头开始，不影响插件本体。
+        }
+    }
+
+    private void SaveHistory()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(_historyPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            File.WriteAllText(_historyPath, JsonSerializer.Serialize(History));
+        }
+        catch (Exception)
+        {
+            // 写不进去就算了，内存里的记录还在。
+        }
+    }
+
+    /// <summary>把执行记录导出成纯文本。返回失败原因，成功返回 null。</summary>
+    public static string? ExportHistory(string path, IEnumerable<ResetReport> reports)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var lines = new List<string>
+            {
+                "课后自动复原 · 执行记录",
+                $"导出时间：{DateTime.Now:yyyy-MM-dd HH:mm:ss}",
+                new string('=', 40)
+            };
+            lines.AddRange(reports.Select(x => x.ToString()));
+            File.WriteAllLines(path, lines);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
     }
 
     #endregion
 
-    /// <summary>录入桌面基线。返回失败原因，成功时返回 null。</summary>
+    /// <summary>录入桌面基线，并把桌面上现有的项目备份进插件目录。返回失败原因，成功时返回 null。</summary>
     public string? CaptureBaseline()
     {
         var snapshot = _desktop.Capture();
@@ -971,9 +1187,11 @@ internal sealed class ClassResetService : IHostedService
             return _desktop.LastSafetyBlock ?? "录入失败";
         }
 
+        var backup = _desktop.BackupBaseline();
         Record($"已录入桌面基线：{snapshot.Entries.Count} 个项目" +
-               (snapshot.HasIconPositions ? $"、{snapshot.IconPositions.Count} 个图标位置" : "（未读到图标位置）"));
-        return null;
+               (snapshot.HasIconPositions ? $"、{snapshot.IconPositions.Count} 个图标位置" : "（未读到图标位置）") +
+               $"；{backup.Summary}");
+        return backup.Error;
     }
 
     /// <summary>设置页里的「演练一次」：整套流程照走，但只报告不动手。</summary>

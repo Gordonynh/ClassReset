@@ -76,6 +76,27 @@ internal static class UsbEjector
         return drives;
     }
 
+    /// <summary>
+    /// 读卷序列号，用于 U 盘白名单。读不到返回空串。
+    /// </summary>
+    public static string VolumeSerial(DriveInfo drive)
+    {
+        try
+        {
+            var root = drive.Name.TrimEnd('\\') + "\\";
+            if (!GetVolumeInformation(root, null, 0, out var serial, out _, out _, null, 0))
+            {
+                return string.Empty;
+            }
+
+            return serial.ToString("X8");
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+    }
+
     /// <summary>弹出所有可移动磁盘。</summary>
     public static List<EjectResult> EjectAll()
     {
@@ -193,4 +214,10 @@ internal static class UsbEjector
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool GetVolumeInformation(string rootPath,
+        System.Text.StringBuilder? volumeName, uint nameSize, out uint serialNumber,
+        out uint maxComponentLength, out uint fileSystemFlags,
+        System.Text.StringBuilder? fileSystemName, uint fileSystemSize);
 }
