@@ -111,6 +111,91 @@ internal static class RecycleBin
     }
 
     /// <summary>
+    /// 把项目移动到一个指定文件夹，不经过 Shell 回收站。
+    /// </summary>
+    /// <remarks>
+    /// 回收站在某些位置不可靠（系统盘被禁用、配额清零、SHFileOperation 静默失败），
+    /// 移动是纯文件系统操作，不依赖 Shell，结果可预期，也能随时手动翻回来。
+    /// <para/>
+    /// 重名时加序号后缀，<b>绝不覆盖</b>目标里已有的东西。
+    /// </remarks>
+    /// <returns>确实已经不在原位的路径。</returns>
+    public static List<string> MoveToFolder(IEnumerable<string> paths, string folder)
+    {
+        var done = new List<string>();
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            return done;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception)
+        {
+            return done;
+        }
+
+        foreach (var path in paths.Where(x => !string.IsNullOrWhiteSpace(x))
+                     .Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar));
+                if (string.IsNullOrEmpty(name))
+                {
+                    continue;
+                }
+
+                var target = UniquePath(folder, name);
+                if (Directory.Exists(path))
+                {
+                    Directory.Move(path, target);
+                }
+                else if (File.Exists(path))
+                {
+                    File.Move(path, target);
+                }
+            }
+            catch (Exception)
+            {
+                // 单项失败不影响其余，最终按「还在不在」统一判定。
+            }
+
+            if (!File.Exists(path) && !Directory.Exists(path))
+            {
+                done.Add(path);
+            }
+        }
+
+        return done;
+    }
+
+    /// <summary>在目标文件夹里找一个不重名的路径。</summary>
+    private static string UniquePath(string folder, string name)
+    {
+        var candidate = Path.Combine(folder, name);
+        if (!File.Exists(candidate) && !Directory.Exists(candidate))
+        {
+            return candidate;
+        }
+
+        var stem = Path.GetFileNameWithoutExtension(name);
+        var ext = Path.GetExtension(name);
+        for (var i = 1; i < 1000; i++)
+        {
+            candidate = Path.Combine(folder, $"{stem} ({i}){ext}");
+            if (!File.Exists(candidate) && !Directory.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return Path.Combine(folder, $"{stem} ({DateTime.Now:yyyyMMddHHmmss}){ext}");
+    }
+
+    /// <summary>
     /// <c>SHFILEOPSTRUCTW</c>。
     /// </summary>
     /// <remarks>

@@ -30,6 +30,9 @@
                         <Button Click="OnRunNow" Classes="accent">
                             <ci:IconText Glyph="&#xE768;" Text="立即执行"/>
                         </Button>
+                        <Button Click="OnExportLog">
+                            <ci:IconText Glyph="&#xE8C8;" Text="导出记录"/>
+                        </Button>
                     </StackPanel>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
@@ -51,6 +54,20 @@
                     <Button Click="OnCapture">
                         <ci:IconText Glyph="&#xE722;" Text="录入当前布局"/>
                     </Button>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE9D5;}"
+                                       Header="备份历史"
+                                       Description="{Binding BackupHistoryText}">
+                <controls:SettingsExpander.Footer>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock VerticalAlignment="Center"
+                                   Text="{Binding Settings.BackupKeepCount, StringFormat='保留 {0} 份'}"/>
+                        <Button Click="OnCleanBackups">
+                            <ci:IconText Glyph="&#xE74D;" Text="清理旧备份"/>
+                        </Button>
+                    </StackPanel>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
@@ -101,6 +118,14 @@
                         <TextBlock VerticalAlignment="Center" MinWidth="54"
                                    Text="{Binding CellSizeText}"/>
                     </StackPanel>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE7F4;}"
+                                       Header="每个屏幕都盖遮罩"
+                                       Description="教室双屏时副屏也能被拦住。老机器嫌开销大可以关掉，只盖主屏。">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding Settings.OverlayAllScreens, Mode=TwoWay}"/>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
@@ -164,6 +189,26 @@
                 <shared:TokenListEditor x:Name="NeverSubjectsEditor"/>
             </controls:SettingsExpander>
 
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE9D5;}"
+                                       Header="按科目定制复原动作"
+                                       Description="{Binding SubjectActionsSummary}">
+                <shared:TokenListEditor x:Name="SubjectActionsEditor"/>
+            </controls:SettingsExpander>
+
+            <Separator Margin="0 12 0 4"/>
+            <ci:IconText Glyph="&#xE768;" Text="考试 / 免打扰" Margin="0 0 0 4"/>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE768;}"
+                                       Header="启用免打扰"
+                                       Description="{Binding QuietSummary}">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding Settings.QuietModeEnabled, Mode=TwoWay}"/>
+                </controls:SettingsExpander.Footer>
+                <TextBox Margin="0 8 0 0"
+                         Watermark="到点自动结束，如 11:30；留空 = 手动关闭"
+                         Text="{Binding Settings.QuietUntil, Mode=TwoWay}"/>
+            </controls:SettingsExpander>
+
             <Separator Margin="0 12 0 4"/>
             <ci:IconText Glyph="&#xE7BA;" Text="触发条件" Margin="0 0 0 4"/>
 
@@ -223,9 +268,9 @@
             </controls:SettingsExpander>
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE71C;}"
-                                       Header="不会被自动关闭的程序"
-                                       Description="系统程序默认受保护，无需添加。">
-                <shared:TokenListEditor x:Name="NeverCloseEditor"/>
+                                       Header="用户自定义进程白名单"
+                                       Description="{Binding WhitelistSummary}">
+                <shared:TokenListEditor x:Name="ProcessWhitelistEditor"/>
             </controls:SettingsExpander>
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE88E;}" Header="弹出 U 盘">
@@ -234,19 +279,47 @@
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE71C;}"
+                                       Header="U 盘白名单"
+                                       Description="{Binding UsbWhitelistSummary}">
+                <shared:TokenListEditor x:Name="UsbWhitelistEditor"/>
+            </controls:SettingsExpander>
+
             <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE74D;}"
-                                       Header="新增文件移入回收站"
-                                       Description="{Binding RecycleWarning}">
+                                       Header="清理桌面"
+                                       Description="关掉这一项，下面三种处理方式都不执行。">
                 <controls:SettingsExpander.Footer>
                     <ToggleSwitch IsChecked="{Binding Settings.RecycleNewDesktopItems, Mode=TwoWay}"/>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
+            <TextBlock Classes="l-instructive" TextWrapping="Wrap" Margin="0 6 0 0"
+                       Text="新增文件怎么处理：三选一，按下面的优先级顺序排列。选中项生效，其余显示「不生效」。"/>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE8B7;}"
+                                       Header="移动到指定文件夹"
+                                       Description="{Binding MoveFolderWarning}">
+                <controls:SettingsExpander.Footer>
+                    <RadioButton GroupName="DesktopCleanMode" IsChecked="{Binding UseMoveToFolder, Mode=TwoWay}"/>
+                </controls:SettingsExpander.Footer>
+                <TextBox Margin="0 8 0 0"
+                         Watermark="留空 = 桌面下的「临时文件」；可填绝对路径"
+                         Text="{Binding Settings.DesktopTrashFolder, Mode=TwoWay}"/>
+            </controls:SettingsExpander>
+
             <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE74D;}"
-                                       Header="直接删除，不放入回收站"
+                                       Header="移入回收站"
+                                       Description="{Binding RecycleWarning}">
+                <controls:SettingsExpander.Footer>
+                    <RadioButton GroupName="DesktopCleanMode" IsChecked="{Binding UseRecycleBin, Mode=TwoWay}"/>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE711;}"
+                                       Header="直接删除"
                                        Description="{Binding DirectDeleteWarning}">
                 <controls:SettingsExpander.Footer>
-                    <ToggleSwitch IsChecked="{Binding Settings.DeleteWithoutRecycleBin, Mode=TwoWay}"/>
+                    <RadioButton GroupName="DesktopCleanMode" IsChecked="{Binding UseDirectDelete, Mode=TwoWay}"/>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
@@ -269,6 +342,14 @@
                         <TextBlock VerticalAlignment="Center" MinWidth="54"
                                    Text="{Binding Settings.MaxRecycleItems, StringFormat='{}{0} 项'}"/>
                     </StackPanel>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE8A5;}"
+                                       Header="补齐被删的桌面图标"
+                                       Description="从录入基线时的备份里补回来；目标已存在时不覆盖。">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding Settings.RestoreMissingDesktopItems, Mode=TwoWay}"/>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
@@ -313,6 +394,63 @@
                                 Value="{Binding Settings.ShutdownCountdownSeconds, Mode=TwoWay}"/>
                         <TextBlock VerticalAlignment="Center" MinWidth="54"
                                    Text="{Binding Settings.ShutdownCountdownSeconds, StringFormat='{}{0} 秒'}"/>
+                    </StackPanel>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <Separator Margin="0 12 0 4"/>
+            <ci:IconText Glyph="&#xE71B;" Text="外部触发（链接 / 自动化）" Margin="0 0 0 4"/>
+
+            <TextBlock Classes="l-instructive" TextWrapping="Wrap"
+                       Text="ClassIsland 的自动化页面里可直接添加「执行课后复原」等行动，手动运行，或配合 Uri / 托盘菜单 / 信号等触发器组成规则集。行动与下面的链接走同一套流程：照弹倒计时、可取消、遵守进程白名单和桌面基线绑定。"/>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE71B;}"
+                                       Header="允许链接触发"
+                                       Description="{Binding UriTriggerSummary}">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding Settings.EnableUriTrigger, Mode=TwoWay}"/>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE72E;}"
+                                       Header="链接令牌（可选）"
+                                       Description="留空则不校验。填了之后链接必须带 ?token= 同样的值，只是防止误触，不是安全边界。">
+                <TextBox Margin="0 8 0 0"
+                         Watermark="留空 = 不校验令牌"
+                         Text="{Binding Settings.UriTriggerToken, Mode=TwoWay}"/>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE71B;}"
+                                       Header="可用链接"
+                                       Description="{Binding UriListText}">
+                <controls:SettingsExpander.Footer>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Click="OnCopyUri">
+                            <ci:IconText Glyph="&#xE8C8;" Text="复制执行链接"/>
+                        </Button>
+                        <Button Click="OnCreateShortcut">
+                            <ci:IconText Glyph="&#xE7B5;" Text="创建桌面快捷方式"/>
+                        </Button>
+                    </StackPanel>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <Separator Margin="0 12 0 4"/>
+            <ci:IconText Glyph="&#xE8B7;" Text="配置迁移" Margin="0 0 0 4"/>
+
+            <TextBlock Classes="l-instructive" TextWrapping="Wrap"
+                       Text="导出的是设置项，不含桌面基线——基线绑定本机（机器名 + 用户 SID + 桌面路径），拷到别的电脑也用不了。导入会整体替换当前设置，请先导出备份。"/>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE8B7;}"
+                                       Header="导入 / 导出设置">
+                <controls:SettingsExpander.Footer>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Click="OnExportSettings">
+                            <ci:IconText Glyph="&#xE8C8;" Text="导出"/>
+                        </Button>
+                        <Button Click="OnImportSettings">
+                            <ci:IconText Glyph="&#xE8B7;" Text="导入"/>
+                        </Button>
                     </StackPanel>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>

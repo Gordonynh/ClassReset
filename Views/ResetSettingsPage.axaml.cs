@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
+using Avalonia.Platform.Storage;
 using ClassIsland.ClassReset.Interop;
 using ClassIsland.ClassReset.Models;
 using ClassIsland.ClassReset.Services;
@@ -81,12 +84,56 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
             RunningProcessNames,
             "自定义关键词");
 
-        Editor("NeverCloseEditor")?.Configure(
-            () => Settings.NeverCloseProcesses.ToList(),
-            list => { Settings.NeverCloseProcesses = list; Settings.Save(); },
-            RunningProcessNames,
-            "程序名，不含 .exe");
+        Editor("ProcessWhitelistEditor")?.Configure(
+            () => Settings.ProcessWhitelist.ToList(),
+            list => { Settings.ProcessWhitelist = list; Settings.Save(); RefreshLight(); },
+            WhitelistSuggestions,
+            "进程名:xxx / 标题:xxx / 路径:xxx，支持 * 通配",
+            NormalizeWhitelist, "格式无法识别");
+
+        Editor("UsbWhitelistEditor")?.Configure(
+            () => Settings.UsbWhitelist.ToList(),
+            list => { Settings.UsbWhitelist = list; Settings.Save(); RefreshLight(); },
+            UsbSuggestions,
+            "标签:xxx / 盘符:E / 序列号:xxx，支持 * 通配",
+            NormalizeUsb, "格式无法识别");
+
+        Editor("SubjectActionsEditor")?.Configure(
+            () => Settings.SubjectActionRules.ToList(),
+            list => { Settings.SubjectActionRules = list; Settings.Save(); RefreshLight(); },
+            () => _service?.AllSubjectNames ?? [],
+            "科目:关程序,弹U盘,清桌面,补图标,排位置",
+            NormalizeSubjectActions, "格式无法识别，如 体育:弹U盘,排位置");
     }
+
+    /// <summary>U 盘白名单候选：当前插着的盘的标签和盘符。</summary>
+    private static List<string> UsbSuggestions()
+    {
+        var result = new List<string>();
+        try
+        {
+            foreach (var drive in UsbEjector.FindRemovableDrives())
+            {
+                var label = drive.VolumeLabel;
+                if (!string.IsNullOrWhiteSpace(label))
+                {
+                    result.Add($"标签:{label}");
+                }
+
+                result.Add($"盘符:{drive.Name.TrimEnd(Path.DirectorySeparatorChar)}");
+            }
+        }
+        catch (Exception)
+        {
+            // 枚举失败就留空，手动输入照样可用。
+        }
+
+        return result.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string? NormalizeUsb(string text) => UsbWhitelistEntry.Parse(text)?.ToString();
+
+    private static string? NormalizeSubjectActions(string text) => SubjectActionEntry.Parse(text)?.ToString();
 
     private ClassIsland.PluginShared.TokenListEditor? Editor(string name) =>
         this.FindControl<ClassIsland.PluginShared.TokenListEditor>(name);
@@ -112,7 +159,100 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
         }
     }
 
+    /// <summary>白名单候选项：当前开着的进程名，外加几个窗口标题。</summary>
+    private static List<string> WhitelistSuggestions()
+    {
+        var result = new List<string>();
+        var titles = 0;
+        try
+        {
+            foreach (var w in WindowScanner.Enumerate())
+            {
+                if (!string.IsNullOrWhiteSpace(w.ProcessName))
+                {
+                    result.Add($"进程名:{w.ProcessName}");
+                }
+
+                // 标题太长会把整排选项撑开，截一下；按包含匹配，截过的片段照样能命中。
+                if (titles < 5 && !string.IsNullOrWhiteSpace(w.Title))
+                {
+                    var title = w.Title.Length > 30 ? w.Title[..30] + "…" : w.Title;
+                    result.Add($"标题:{title}");
+                    titles++;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // 枚举失败就没有候选项，手动输入仍然可用。
+        }
+
+        return result.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string? NormalizeWhitelist(string text) => ProcessWhitelistEntry.Parse(text)?.ToString();
+
+    /// <summary>三种清理方式单选，界面上用 RadioButton 直接选。</summary>
+    public bool UseMoveToFolder
+    {
+        get => Settings.CleanMode == DesktopCleanMode.MoveToFolder;
+        set { if (value) SetCleanMode(DesktopCleanMode.MoveToFolder); }
+    }
+
+    public bool UseRecycleBin
+    {
+        get => Settings.CleanMode == DesktopCleanMode.RecycleBin;
+        set { if (value) SetCleanMode(DesktopCleanMode.RecycleBin); }
+    }
+
+    public bool UseDirectDelete
+    {
+        get => Settings.CleanMode == DesktopCleanMode.DeletePermanently;
+        set { if (value) SetCleanMode(DesktopCleanMode.DeletePermanently); }
+    }
+
+    private void SetCleanMode(DesktopCleanMode mode)
+    {
+        if (Settings.CleanMode == mode)
+        {
+            return;
+        }
+
+        Settings.CleanMode = mode;
+        Settings.Save();
+        RefreshLight();
+        Raise(nameof(UseMoveToFolder), nameof(UseRecycleBin), nameof(UseDirectDelete));
+    }
+
+    private string CurrentCleanModeName => Settings.CleanMode switch
+    {
+        DesktopCleanMode.MoveToFolder => "移动到指定文件夹",
+        DesktopCleanMode.DeletePermanently => "直接删除",
+        _ => "回收站"
+    };
+
+    private string InactiveText => $"不生效（当前使用「{CurrentCleanModeName}」）。";
+
     #region 显示文字
+
+    /// <summary>白名单当前内容，把格式问题当场说出来。</summary>
+    public string WhitelistSummary
+    {
+        get
+        {
+            var rules = ProcessWhitelistEntry.ParseAll(Settings.ProcessWhitelist);
+            var invalid = Settings.ProcessWhitelist.Count(x => ProcessWhitelistEntry.Parse(x) is null);
+            var head = rules.Count == 0
+                ? "当前为空：所有任务栏程序都会被关闭，也都可能触发复原。"
+                : $"当前 {rules.Count} 条：{string.Join("、", rules.Select(x => x.ToString()))}";
+            if (invalid > 0)
+            {
+                head += $"；另有 {invalid} 条格式不对已忽略";
+            }
+
+            return head + "\n命中的程序不关闭、也不计入触发判定。批注这类要一直开着的软件写进来即可。";
+        }
+    }
 
     /// <summary>现在有哪些「需要收拾」的情况。</summary>
     public string StatusText
@@ -126,12 +266,16 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
 
             var reasons = _service.CollectReasons(Settings);
             var windows = WindowScanner.Enumerate();
+            var whiteList = ProcessWhitelistEntry.ParseAll(Settings.ProcessWhitelist);
+            var protectedCount = windows.Count(w => ProcessGuard.IsWhitelistedWindow(w, whiteList, out _));
             var head = reasons.Count == 0
                 ? "当前无需重置。"
                 : "将触发：" + string.Join("；", reasons);
             var subject = _service.CurrentPreviousSubject;
             var subjectText = string.IsNullOrEmpty(subject) ? string.Empty : $"　上一节：{subject}";
-            return $"{head}\n任务栏窗口 {windows.Count} 个。{subjectText}";
+            return $"{head}\n任务栏窗口 {windows.Count} 个" +
+                   (protectedCount > 0 ? $"（其中 {protectedCount} 个在白名单里，不关不触发）" : string.Empty) +
+                   $"。{subjectText}";
         }
     }
 
@@ -155,7 +299,11 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
             var line = $"已录入 {s.CapturedAt:MM-dd HH:mm}：{s.Entries.Count} 个项目" +
                        (s.HasIconPositions ? $"、{s.IconPositions.Count} 个图标位置" : "（未读到图标位置）");
             var diff = desktop.Compare();
-            return $"{line}\n当前：{diff.Summary}";
+            var backup = desktop.BackupCount;
+            var backupText = backup == 0
+                ? $"\n备份：0 项（{desktop.BackupFolder}），缺失时无法补齐"
+                : $"\n备份：{backup} 项（{desktop.BackupFolder}）";
+            return $"{line}\n当前：{diff.Summary}{backupText}";
         }
     }
 
@@ -183,11 +331,25 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
         }
     }
 
-    /// <summary>直接删除那一项的说明。开着时必须把「找不回来」说在明面上。</summary>
-    public string DirectDeleteWarning =>
-        Settings.DeleteWithoutRecycleBin
-            ? "⚠ 已开启：桌面上新增的文件会被永久删除，不进回收站，无法找回。"
-            : "先尝试回收站；回收站用不了时如实上报而不删除。开启后则直接永久删除。";
+    /// <summary>移动模式的说明，把实际目标路径说清楚。</summary>
+    public string MoveFolderWarning
+    {
+        get
+        {
+            if (Settings.CleanMode != DesktopCleanMode.MoveToFolder)
+            {
+                return InactiveText + "把多余文件移到一个文件夹，随时能翻回来。适合 C 盘回收站不可靠的环境。";
+            }
+
+            var folder = DesktopLayoutService.TrashFolderPath(Settings);
+            return $"当前使用：{folder}\n重名自动加序号，不覆盖已有文件。";
+        }
+    }
+
+    /// <summary>直接删除那一项的说明。选中时必须把「找不回来」说在明面上。</summary>
+    public string DirectDeleteWarning => Settings.CleanMode != DesktopCleanMode.DeletePermanently
+        ? InactiveText + "选中后新增文件会被永久删除，不进回收站，无法找回。"
+        : "⚠ 已选中：桌面上新增的文件会被永久删除，不进回收站，无法找回。";
 
     public string CellSizeText => $"{Settings.OverlayCellSize:F0} px";
 
@@ -226,19 +388,19 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
     {
         get
         {
-            if (Settings.DeleteWithoutRecycleBin)
+            if (Settings.CleanMode != DesktopCleanMode.RecycleBin)
             {
-                return "当前为直接删除，删掉找不回来。过大的文件与文件夹仍会自动跳过。";
+                return InactiveText + "新增文件移入回收站，可随时找回。";
             }
 
             var desktop = DesktopLayoutService.UserDesktop;
             if (!DesktopLayoutService.CanRecycleOnDesktop)
             {
-                return $"⚠ 桌面（{desktop}）可能不支持回收站。届时会如实上报而不删除，" +
-                       "确需清理请开启下面的「直接删除」。";
+                return $"⚠ 已选中，但桌面（{desktop}）可能不支持回收站。届时会如实上报而不删除，" +
+                       "可改选「移动到指定文件夹」或「直接删除」。";
             }
 
-            return "新增文件移入回收站，可随时找回。过大的文件自动跳过。";
+            return "当前使用：新增文件移入回收站，可随时找回。过大的文件自动跳过。";
         }
     }
 
@@ -285,14 +447,17 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
     {
         Raise(nameof(GraceText), nameof(CellSizeText), nameof(CellSizeSummary),
             nameof(RetryDelayText), nameof(DirectDeleteWarning), nameof(RecycleWarning),
-            nameof(AcrossTimesSummary), nameof(ShutdownTimesSummary), nameof(HistoryText));
+            nameof(MoveFolderWarning), nameof(UseMoveToFolder), nameof(UseRecycleBin),
+            nameof(UseDirectDelete), nameof(AcrossTimesSummary), nameof(ShutdownTimesSummary),
+            nameof(WhitelistSummary), nameof(HistoryText), nameof(UriTriggerSummary), nameof(UriListText),
+            nameof(UsbWhitelistSummary), nameof(SubjectActionsSummary), nameof(QuietSummary));
     }
 
     /// <summary>全部重算，包括要枚举窗口和桌面的那几项。只在按「刷新」和状态真的变了时调。</summary>
     private void Refresh()
     {
         RefreshLight();
-        Raise(nameof(StatusText), nameof(BaselineText), nameof(RecycleWarning));
+        Raise(nameof(StatusText), nameof(BaselineText), nameof(RecycleWarning), nameof(BackupHistoryText));
     }
 
     private void Raise(params string[] names)
@@ -315,6 +480,222 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
     {
         _service?.CaptureBaseline();
         Refresh();
+    }
+
+    /// <summary>链接触发的当前状态，把「关掉了」这件事说在明面上。</summary>
+    public string UriTriggerSummary =>
+        Settings.EnableUriTrigger
+            ? "已开启：classisland://plugins/classreset/... 形式的链接可以触发复原。"
+            : "已关闭：所有外部链接和桌面快捷方式一律不响应。";
+
+    /// <summary>四个可用链接，带上当前令牌，直接可复制。</summary>
+    public string UriListText
+    {
+        get
+        {
+            var token = Settings.UriTriggerToken;
+            return string.Join("\n", ExternalTriggerService.Commands
+                .Select(x => $"{x.Name}：{ExternalTriggerService.BuildUri(x.Command, token)}\n　{x.Description}"));
+        }
+    }
+
+    private async void OnCopyUri(object? sender, RoutedEventArgs e)
+    {
+        var uri = ExternalTriggerService.BuildUri("run", Settings.UriTriggerToken);
+        if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+        {
+            await clipboard.SetTextAsync(uri);
+        }
+    }
+
+    private void OnCreateShortcut(object? sender, RoutedEventArgs e)
+    {
+        var path = ExternalTriggerService.CreateDesktopShortcut(out var error);
+        if (path is not null)
+        {
+            _service?.RecordExternal($"已在桌面创建快捷方式：{path}");
+            Refresh();
+        }
+        else
+        {
+            _service?.RecordExternal($"创建桌面快捷方式失败：{error}");
+        }
+    }
+
+    /// <summary>U 盘白名单当前内容。</summary>
+    public string UsbWhitelistSummary
+    {
+        get
+        {
+            var rules = UsbWhitelistEntry.ParseAll(Settings.UsbWhitelist);
+            var invalid = Settings.UsbWhitelist.Count(x => UsbWhitelistEntry.Parse(x) is null);
+            var head = rules.Count == 0
+                ? "当前为空：所有可移动磁盘都会被弹出。"
+                : $"当前 {rules.Count} 条：{string.Join("、", rules.Select(x => x.ToString()))}";
+            if (invalid > 0)
+            {
+                head += $"；另有 {invalid} 条格式不对已忽略";
+            }
+
+            return head + "\n命中的盘既不弹出，也不计入「有 U 盘没弹出」的触发判定。";
+        }
+    }
+
+    /// <summary>按科目定制的当前规则。</summary>
+    public string SubjectActionsSummary
+    {
+        get
+        {
+            var rules = SubjectActionEntry.ParseAll(Settings.SubjectActionRules);
+            var invalid = Settings.SubjectActionRules.Count(x => SubjectActionEntry.Parse(x) is null);
+            var head = rules.Count == 0
+                ? "当前为空：所有科目都按上面的全局开关执行。"
+                : $"当前 {rules.Count} 条：{string.Join("；", rules.Select(x => x.ToString()))}";
+            if (invalid > 0)
+            {
+                head += $"；另有 {invalid} 条格式不对已忽略";
+            }
+
+            return head + "\n只做规则里列的步骤，没列的跳过；没写规则的科目按全局开关走。";
+        }
+    }
+
+    /// <summary>免打扰现在的实际状态。</summary>
+    public string QuietSummary
+    {
+        get
+        {
+            if (!Settings.QuietModeEnabled)
+            {
+                return "关闭：下课和定时关机照常触发。手动执行不受此项影响。";
+            }
+
+            return ClassResetService.IsQuietNow(Settings)
+                ? $"生效中：自动复原与定时关机已暂停，直到 {Settings.QuietUntil} 或手动关闭。"
+                : "已过免打扰时刻或已手动结束，自动流程恢复正常。";
+        }
+    }
+
+    /// <summary>桌面备份历史状态。</summary>
+    public string BackupHistoryText
+    {
+        get
+        {
+            if (_service is null)
+            {
+                return "插件未就绪。";
+            }
+
+            var current = _service.Desktop.BackupCount;
+            var history = _service.Desktop.HistoryCount;
+            return $"当前备份 {current} 项，历史 {history} 份" +
+                   (Settings.BackupKeepCount == 0 ? "（保留 0 份 = 不存历史）" : $"，最多保留 {Settings.BackupKeepCount} 份") +
+                   $"。目录：{_service.Desktop.BackupFolder}";
+        }
+    }
+
+    private void OnCleanBackups(object? sender, RoutedEventArgs e)
+    {
+        if (_service is null)
+        {
+            return;
+        }
+
+        var removed = _service.Desktop.PruneHistory();
+        _service.RecordExternal($"清理旧备份：删除 {removed} 份");
+        Refresh();
+    }
+
+    private async void OnExportLog(object? sender, RoutedEventArgs e)
+    {
+        var path = await PickSave("课后复原-执行记录.txt");
+        if (path is null)
+        {
+            return;
+        }
+
+        var error = ClassResetService.ExportHistory(path, _service?.History ?? []);
+        _service?.RecordExternal(error is null ? $"已导出执行记录：{path}" : $"导出执行记录失败：{error}");
+        Refresh();
+    }
+
+    private async void OnExportSettings(object? sender, RoutedEventArgs e)
+    {
+        var path = await PickSave("课后复原-设置.json");
+        if (path is null)
+        {
+            return;
+        }
+
+        var error = ResetSettings.ExportTo(path);
+        _service?.RecordExternal(error is null ? $"已导出设置：{path}" : $"导出设置失败：{error}");
+    }
+
+    private async void OnImportSettings(object? sender, RoutedEventArgs e)
+    {
+        var top = TopLevel.GetTopLevel(this);
+        if (top?.StorageProvider is not { CanOpen: true } storage)
+        {
+            _service?.RecordExternal("导入设置失败：当前环境不支持选择文件");
+            return;
+        }
+
+        IReadOnlyList<IStorageFile> files;
+        try
+        {
+            files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "导入课后复原设置",
+                AllowMultiple = false
+            });
+        }
+        catch (Exception ex)
+        {
+            _service?.RecordExternal($"导入设置失败：{ex.Message}");
+            return;
+        }
+
+        if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path)
+        {
+            return;
+        }
+
+        var error = ResetSettings.ImportFrom(path);
+        if (error is null)
+        {
+            _service?.RecordExternal($"已导入设置：{path}");
+            Refresh();
+        }
+        else
+        {
+            _service?.RecordExternal($"导入设置失败：{error}");
+        }
+    }
+
+    private async Task<string?> PickSave(string suggested)
+    {
+        var top = TopLevel.GetTopLevel(this);
+        if (top?.StorageProvider is not { CanSave: true } storage)
+        {
+            _service?.RecordExternal("导出失败：当前环境不支持保存文件");
+            return null;
+        }
+
+        try
+        {
+            var file = await storage.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "选择保存位置",
+                SuggestedFileName = suggested,
+                FileTypeChoices = [FilePickerFileTypes.All]
+            });
+            return file?.TryGetLocalPath();
+        }
+        catch (Exception ex)
+        {
+            _service?.RecordExternal($"导出失败：{ex.Message}");
+            return null;
+        }
     }
 
     public new event PropertyChangedEventHandler? PropertyChanged;

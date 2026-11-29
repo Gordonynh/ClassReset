@@ -43,6 +43,8 @@ internal static class AppCloser
     public static Result CloseAll(ResetSettings settings, bool dryRun = false)
     {
         var result = new Result();
+        // 只解析一次：宽限期后还要再判一遍，重复解析没意义。
+        var whiteList = ProcessWhitelistEntry.ParseAll(settings.ProcessWhitelist);
         var windows = WindowScanner.Enumerate();
         if (windows.Count == 0)
         {
@@ -85,7 +87,7 @@ internal static class AppCloser
                 continue;
             }
 
-            if (ProcessGuard.IsProtected(process, settings.NeverCloseProcesses, out var reason))
+            if (ProcessGuard.IsProtected(process, whiteList, out var reason))
             {
                 result.Skipped.Add($"{Describe(group)} — {reason}");
                 process.Dispose();
@@ -134,7 +136,7 @@ internal static class AppCloser
 
                 // 到这一步还活着，说明它自己不肯退（可能卡在保存提示上）。
                 // 再确认一次保护名单——宽限期里进程 ID 有可能已经被复用了。
-                if (ProcessGuard.IsProtected(process, settings.NeverCloseProcesses, out var reason))
+                if (ProcessGuard.IsProtected(process, whiteList, out var reason))
                 {
                     result.Skipped.Add($"{process.ProcessName} — {reason}");
                     continue;
@@ -143,7 +145,7 @@ internal static class AppCloser
                 var name = process.ProcessName;
 
                 // 整棵树里只要有一个受保护的子孙进程，就只结束它自己。
-                var wholeTree = !ProcessGuard.HasProtectedDescendant(process, settings.NeverCloseProcesses,
+                var wholeTree = !ProcessGuard.HasProtectedDescendant(process, whiteList,
                     out var childReason);
                 process.Kill(entireProcessTree: wholeTree);
                 result.Killed.Add(name);

@@ -1,11 +1,27 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace ClassIsland.ClassReset.Models;
+
+/// <summary>
+/// 桌面上新增项目怎么处理。三选一，按这个顺序展示。
+/// </summary>
+public enum DesktopCleanMode
+{
+    /// <summary>移到一个指定文件夹，随时能翻回来。</summary>
+    MoveToFolder,
+
+    /// <summary>移到回收站。</summary>
+    RecycleBin,
+
+    /// <summary>永久删除，找不回来。</summary>
+    DeletePermanently
+}
 
 /// <summary>
 /// 课后自动复原的设置。
@@ -67,6 +83,54 @@ public partial class ResetSettings : ObservableObject
     /// 这些科目下课后<b>一律不重置</b>。同样按刚下课的那一节判断。
     /// </summary>
     [ObservableProperty] private List<string> _neverResetSubjects = [];
+
+    /// <summary>
+    /// 按科目定制复原动作。格式见 <see cref="SubjectActionEntry"/>。
+    /// </summary>
+    /// <remarks>
+    /// 例：<c>体育:弹U盘,排位置</c> 表示体育课下课只弹 U 盘和摆图标，
+    /// 不关程序也不清桌面；没写规则的科目按全局开关走。
+    /// </remarks>
+    [ObservableProperty] private List<string> _subjectActionRules = [];
+
+    #endregion
+
+    #region 外部触发（URL / 自动化）
+
+    /// <summary>
+    /// 允许通过 <c>classisland://plugins/classreset/...</c> 链接触发复原。
+    /// </summary>
+    /// <remarks>
+    /// 走的是和手动执行完全一样的路径：照弹倒计时、随时能点掉、受白名单和基线身份绑定约束。
+    /// 关掉之后所有外部链接一律不响应——教室里不希望别人用一个链接就能让电脑动手时关掉它。
+    /// </remarks>
+    [ObservableProperty] private bool _enableUriTrigger = true;
+
+    /// <summary>
+    /// URL 触发的可选令牌。留空表示不校验；填了之后链接必须带上匹配的 token 参数。
+    /// </summary>
+    /// <remarks>
+    /// 令牌只是防止误触和随手乱点，不是安全边界——本机进程总能读到配置文件。
+    /// 真正拦住误删的是基线的身份绑定和数量、体积熔断。
+    /// </remarks>
+    [ObservableProperty] private string _uriTriggerToken = "";
+
+    #endregion
+
+    #region 考试 / 免打扰
+
+    /// <summary>免打扰模式。开启后到指定时刻之前，自动复原和定时关机都不打扰。</summary>
+    /// <remarks>
+    /// 用于考试、家长会之类「这段时间电脑必须保持原样」的场合。
+    /// 手动执行（设置页按钮、URL、自动化行动）不受影响——那是人明确按下的。
+    /// </remarks>
+    [ObservableProperty] private bool _quietModeEnabled;
+
+    /// <summary>免打扰到什么时候（<c>HH:mm</c>）。留空表示需要手动关闭。</summary>
+    [ObservableProperty] private string _quietUntil = "";
+
+    /// <summary>免打扰时刻的日期。跨零点时据此判断「已经到明天了」。</summary>
+    [ObservableProperty] private DateTime _quietUntilDate = DateTime.MinValue;
 
     #endregion
 
@@ -156,6 +220,15 @@ public partial class ResetSettings : ObservableObject
     /// <summary>弹出可移动磁盘。</summary>
     [ObservableProperty] private bool _ejectRemovableDrives = true;
 
+    /// <summary>
+    /// U 盘白名单：命中的盘不弹出。格式见 <see cref="UsbWhitelistEntry"/>。
+    /// </summary>
+    /// <remarks>
+    /// 老师的备课 U 盘插着不拿走时，一节课下课就被弹掉很烦人。
+    /// 按卷标、盘符或卷序列号匹配，支持通配。
+    /// </remarks>
+    [ObservableProperty] private List<string> _usbWhitelist = [];
+
     /// <summary>把桌面上新增的文件移到回收站。</summary>
     [ObservableProperty] private bool _recycleNewDesktopItems = true;
 
@@ -182,22 +255,52 @@ public partial class ResetSettings : ObservableObject
     [ObservableProperty] private int _maxRecycleItems = 25;
 
     /// <summary>
-    /// 直接删除，不放入回收站。
+    /// 桌面上新增项目怎么处理，三选一。
     /// </summary>
     /// <remarks>
-    /// <b>开了就是永久删除，找不回来。</b>默认关。
+    /// 顺序是「移动 &gt; 回收站 &gt; 直接删除」，默认回收站。选中的那一项生效，
+    /// 另外两项一律不生效——不再靠多个开关互相覆盖来定优先级。
     /// <para/>
-    /// 之所以要这个开关：回收站不是随处可用的，而老版本一旦判定「不支持回收站」
-    /// 就整批只记录不删除，表现成清理从来不生效。现在的做法是
-    /// 先试回收站，失败再看这个开关决定要不要退到直接删除。
-    /// <para/>
-    /// 真正拦住误删的不是这个开关，而是基线的身份绑定（机器名 + 用户 SID + 桌面路径）
-    /// 和数量、体积熔断——它们在这条路径上一条都没放松。
+    /// 回收站失败也不会偷偷降级成永久删除：要永久删除就得明确选第三项。
+    /// 真正拦住误删的是基线的身份绑定（机器名 + 用户 SID + 桌面路径）和数量、体积熔断。
     /// </remarks>
-    [ObservableProperty] private bool _deleteWithoutRecycleBin;
+    [ObservableProperty] private DesktopCleanMode _cleanMode = DesktopCleanMode.RecycleBin;
+
+    /// <summary>旧版本的「移动到指定文件夹」开关，只为读旧配置而留。</summary>
+    [JsonPropertyName("MoveToDesktopFolder")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyMoveToDesktopFolder { get; set; }
+
+    /// <summary>旧版本的「直接删除」开关，只为读旧配置而留。</summary>
+    [JsonPropertyName("DeleteWithoutRecycleBin")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyDeleteWithoutRecycleBin { get; set; }
+
+    /// <summary>
+    /// 移动模式的目标文件夹。
+    /// </summary>
+    /// <remarks>
+    /// 留空表示桌面下的「临时文件」；相对路径按桌面解析；写绝对路径就用绝对路径。
+    /// 目标不存在时会自动创建，重名时自动加序号后缀，绝不覆盖已有文件。
+    /// </remarks>
+    [ObservableProperty] private string _desktopTrashFolder = "临时文件";
 
     /// <summary>恢复桌面图标位置。</summary>
     [ObservableProperty] private bool _restoreIconPositions = true;
+
+    /// <summary>
+    /// 基线里有、现在被删掉的桌面项目，从录入基线时的备份里补齐。
+    /// </summary>
+    /// <remarks>
+    /// 备份只在这里用：录基线时把桌面第一级项目复制进插件目录的
+    /// <c>桌面备份</c> 文件夹，还原时只补比对判为缺失的那几项，
+    /// 且目标已存在时一律跳过、绝不覆盖。
+    /// 没录过基线或备份目录不存在时什么都不做。
+    /// </remarks>
+    [ObservableProperty] private bool _restoreMissingDesktopItems = true;
+
+    /// <summary>桌面备份历史保留几份。0 表示只留当前一份。</summary>
+    [ObservableProperty] private int _backupKeepCount = 5;
 
     /// <summary>
     /// 复原遮罩上像素场的格子边长。
@@ -212,15 +315,36 @@ public partial class ResetSettings : ObservableObject
     [ObservableProperty] private double _overlayCellSize = 10;
 
     /// <summary>
-    /// 永不结束的进程名（不含 .exe，大小写不敏感）。
+    /// 在多屏环境下，每个屏幕都盖一层遮罩。
     /// </summary>
     /// <remarks>
-    /// 这里只是<b>用户可加的额外白名单</b>。真正的硬保护写在
-    /// <see cref="Services.ProcessGuard"/> 里，用户改不动——
+    /// 教室双屏时只盖主屏的话，学生还能在副屏上操作。
+    /// 默认开；老机器嫌像素场开销大可以关掉，只盖主屏。
+    /// </remarks>
+    [ObservableProperty] private bool _overlayAllScreens = true;
+
+    /// <summary>
+    /// 用户自定义进程白名单。命中的程序不关闭、也不计入「需要收拾」的触发判定。
+    /// </summary>
+    /// <remarks>
+    /// 每行一条规则，支持三种写法：
+    /// <list type="bullet">
+    /// <item><c>进程名:xxx</c>（可省略前缀；带 .exe 会自动去掉）</item>
+    /// <item><c>标题:xxx</c> —— 按窗口标题包含匹配</item>
+    /// <item><c>路径:xxx</c> —— 按可执行文件完整路径包含匹配</item>
+    /// </list>
+    /// 值里可以用 <c>*</c> 通配。适合批注、网课、远控这类必须一直开着的软件：
+    /// 光是不关闭还不够——它们开着本身就会触发复原倒计时，所以这里一并从触发判定里排除。
+    /// <para/>
+    /// 真正的硬保护写在 <see cref="Services.ProcessGuard"/> 里，用户改不动——
     /// explorer、系统进程、ClassIsland 自己那些，任何情况下都不许碰。
     /// </remarks>
-    [ObservableProperty] private List<string> _neverCloseProcesses =
+    [ObservableProperty] private List<string> _processWhitelist =
         ["ToDesk", "SunloginClient", "TeamViewer", "BingWallpaper"];
+
+    /// <summary>旧版本的白名单字段，只为读旧配置而留。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [ObservableProperty] private List<string>? _neverCloseProcesses;
 
     #endregion
 
@@ -249,6 +373,8 @@ public partial class ResetSettings : ObservableObject
         }
 
         Current.MigrateLegacyAcrossTime();
+        Current.MigrateLegacyWhitelist();
+        Current.MigrateLegacyCleanMode();
         Current.PropertyChanged += (_, _) => Current.Save();
     }
 
@@ -267,11 +393,72 @@ public partial class ResetSettings : ObservableObject
                 Directory.CreateDirectory(dir);
             }
 
-            File.WriteAllText(_configPath, JsonSerializer.Serialize(this, JsonOptions));
+            File.WriteAllText(_configPath, Serialize());
         }
         catch (Exception)
         {
             // 存不上就算了，下次再存。
+        }
+    }
+
+    private string Serialize() => JsonSerializer.Serialize(this, JsonOptions);
+
+    /// <summary>把当前设置导出到指定文件。返回失败原因，成功返回 null。</summary>
+    /// <remarks>
+    /// 导出的只是设置项，不包含桌面基线——基线绑机器（机器名 + SID + 桌面路径），
+    /// 拷到别的电脑上也用不了，而且里面可能有学生文件的备份。
+    /// </remarks>
+    public static string? ExportTo(string path)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            File.WriteAllText(path, Current.Serialize());
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    /// <summary>从文件导入设置。返回失败原因，成功返回 null。</summary>
+    /// <remarks>
+    /// 先反序列化成临时对象再校验，成功了才整体替换 <see cref="Current"/>——
+    /// 半截坏配置比没有配置更糟。机器相关的字段（免打扰日期）不导入。
+    /// </remarks>
+    public static string? ImportFrom(string path)
+    {
+        try
+        {
+            var text = File.ReadAllText(path);
+            if (JsonSerializer.Deserialize<ResetSettings>(text, JsonOptions) is not { } loaded)
+            {
+                return "文件内容不是有效的设置";
+            }
+
+            // 机器相关字段留在本地，不跟着配置走。
+            loaded.QuietUntilDate = DateTime.MinValue;
+            loaded.LegacyMoveToDesktopFolder = null;
+            loaded.LegacyDeleteWithoutRecycleBin = null;
+            loaded.NeverCloseProcesses = null;
+            loaded.ForceRunAcrossTime = null;
+
+            Current = loaded;
+            Current.MigrateLegacyAcrossTime();
+            Current.MigrateLegacyWhitelist();
+            Current.MigrateLegacyCleanMode();
+            Current.Save();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
         }
     }
 
@@ -344,5 +531,54 @@ public partial class ResetSettings : ObservableObject
         }
 
         ForceRunAcrossTime = null;
+    }
+
+    /// <summary>
+    /// 把老版本的 <see cref="NeverCloseProcesses"/> 并进 <see cref="ProcessWhitelist"/>。
+    /// </summary>
+    /// <remarks>
+    /// 老字段只有进程名一种写法，迁进来就是「进程名:xxx」，行为完全沿用。
+    /// 只在老字段非空时迁，迁完清空——下次存盘就不再写它了。
+    /// </remarks>
+    private void MigrateLegacyWhitelist()
+    {
+        if (NeverCloseProcesses is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (var item in NeverCloseProcesses)
+        {
+            var text = item?.Trim();
+            if (!string.IsNullOrEmpty(text) &&
+                !ProcessWhitelist.Contains(text, StringComparer.OrdinalIgnoreCase))
+            {
+                ProcessWhitelist.Add(text);
+            }
+        }
+
+        NeverCloseProcesses = null;
+    }
+
+    /// <summary>
+    /// 把老版本的两个开关并进 <see cref="CleanMode"/>。
+    /// </summary>
+    /// <remarks>
+    /// 老版本优先级是「移动 &gt; 直接删除 &gt; 回收站」，按同样的顺序迁移，
+    /// 老配置的行为一点不变。迁完清空，下次存盘就不再写旧字段。
+    /// </remarks>
+    private void MigrateLegacyCleanMode()
+    {
+        if (LegacyMoveToDesktopFolder == true)
+        {
+            CleanMode = DesktopCleanMode.MoveToFolder;
+        }
+        else if (LegacyDeleteWithoutRecycleBin == true)
+        {
+            CleanMode = DesktopCleanMode.DeletePermanently;
+        }
+
+        LegacyMoveToDesktopFolder = null;
+        LegacyDeleteWithoutRecycleBin = null;
     }
 }
