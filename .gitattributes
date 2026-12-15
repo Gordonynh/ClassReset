@@ -1,0 +1,4 @@
+# 统一用 LF 存进仓库。#2 把一半文件改成了 CRLF，diff 因此大了一倍多；以后 Windows 上检出时 git 会按本机设置转换。
+* text=auto eol=lf
+*.png binary
+*.ico binary
