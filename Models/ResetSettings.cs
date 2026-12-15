@@ -130,8 +130,11 @@ public partial class ResetSettings : ObservableObject
     /// </summary>
     /// <remarks>
     /// 服务只监听 127.0.0.1，不对局域网开放；链接令牌和 classisland: 链接共用同一个。
+    /// <para/>
+    /// 默认关闭，并且<b>必须设了令牌才响应</b>：本机任何网页都能在后台向 127.0.0.1 发 GET 请求
+    /// （一个 img 标签就够），不设令牌的话，随便打开一个网页就可能让这台电脑开始复原。
     /// </remarks>
-    [ObservableProperty] private bool _enableLocalHttpTrigger = true;
+    [ObservableProperty] private bool _enableLocalHttpTrigger;
 
     /// <summary>本机触发服务监听的端口。</summary>
     [ObservableProperty] private int _localHttpPort = 18273;

@@ -164,7 +164,21 @@ internal sealed class LocalHttpTriggerService : IDisposable
                     return;
                 }
 
-                _external.Invoke(command.Trim().ToLowerInvariant(), tokenValue);
+                // 本机网页也能悄悄请求 127.0.0.1，所以这里没设令牌就一律拒绝，不像 classisland: 链接那样可以留空。
+                if (string.IsNullOrEmpty(ResetSettings.Current.UriTriggerToken))
+                {
+                    _reset.RecordExternal("本机链接触发需要先设链接令牌，已忽略");
+                    await Respond(stream, 403, "未设置链接令牌，本机链接不响应。请先在插件设置里填写令牌。", token)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                if (!_external.Invoke(command.Trim().ToLowerInvariant(), tokenValue))
+                {
+                    await Respond(stream, 403, "令牌不对，未触发。", token).ConfigureAwait(false);
+                    return;
+                }
+
                 await Respond(stream, 200, "已触发：" + command, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -200,7 +214,12 @@ internal sealed class LocalHttpTriggerService : IDisposable
     private static async Task Respond(NetworkStream stream, int status, string message, CancellationToken token)
     {
         var body = Encoding.UTF8.GetBytes(message);
-        var reason = status == 200 ? "OK" : "Not Found";
+        var reason = status switch
+        {
+            200 => "OK",
+            403 => "Forbidden",
+            _ => "Not Found"
+        };
         var head = Encoding.ASCII.GetBytes(
             $"HTTP/1.1 {status} {reason}\r\n" +
             "Content-Type: text/plain; charset=utf-8\r\n" +

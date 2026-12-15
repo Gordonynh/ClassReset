@@ -425,8 +425,8 @@
             </controls:SettingsExpander>
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE72E;}"
-                                       Header="链接令牌（可选）"
-                                       Description="留空则不校验。填了之后链接必须带 ?token= 同样的值，只是防止误触，不是安全边界。">
+                                       Header="链接令牌"
+                                       Description="classisland: 链接留空则不校验；下面的本机链接必须设了令牌才响应。填了之后链接必须带 ?token= 同样的值。">
                 <TextBox Margin="0 8 0 0"
                          Watermark="留空 = 不校验令牌"
                          Text="{Binding Settings.UriTriggerToken, Mode=TwoWay}"/>
@@ -451,7 +451,7 @@
             <ci:IconText Glyph="&#xE71B;" Text="本机链接触发（127.0.0.1）" Margin="0 0 0 4"/>
 
             <TextBlock Classes="l-instructive" TextWrapping="Wrap"
-                       Text="在本机浏览器打开 http://127.0.0.1:端口/run 就能触发复原。只监听 127.0.0.1，局域网里的其它设备连不上；开关和端口改动立即生效。"/>
+                       Text="在本机浏览器打开 http://127.0.0.1:端口/run?token=令牌 就能触发复原。默认关闭；只监听 127.0.0.1，局域网里的其它设备连不上。必须先设链接令牌：本机打开的任何网页都能在后台访问 127.0.0.1，没有令牌就等于谁都能触发。开关和端口改动立即生效。"/>
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource &#xE71B;}"
                                        Header="允许本机链接触发"

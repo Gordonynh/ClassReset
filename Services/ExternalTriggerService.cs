@@ -72,7 +72,8 @@ internal sealed class ExternalTriggerService
     /// 执行一个外部动作。classisland: 链接和本机 127.0.0.1 链接都走这里，
     /// 令牌校验只做一次，命令也只在这一处分发。
     /// </summary>
-    public void Invoke(string command, string? token)
+    /// <returns>令牌校验没过返回 false，其余情况返回 true（命令是否认得另有日志）。</returns>
+    public bool Invoke(string command, string? token)
     {
         var settings = ResetSettings.Current;
 
@@ -81,7 +82,7 @@ internal sealed class ExternalTriggerService
             !string.Equals(token, settings.UriTriggerToken, StringComparison.Ordinal))
         {
             _reset.RecordExternal("外部触发链接令牌不匹配，已忽略");
-            return;
+            return false;
         }
 
         switch (command)
@@ -102,6 +103,8 @@ internal sealed class ExternalTriggerService
                 _reset.RecordExternal($"外部触发链接的命令无法识别：{command}");
                 break;
         }
+
+        return true;
     }
 
     /// <summary>从 URI 的查询串里取一个参数，取不到返回空串。</summary>

@@ -523,7 +523,9 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
     /// <summary>本机 HTTP 触发的当前状态。</summary>
     public string LocalTriggerSummary =>
         Settings.EnableLocalHttpTrigger
-            ? $"监听 127.0.0.1:{Settings.LocalHttpPort}，只对这台电脑开放；令牌与上面的链接共用。"
+            ? string.IsNullOrEmpty(Settings.UriTriggerToken)
+                ? $"监听 127.0.0.1:{Settings.LocalHttpPort}，但还没设链接令牌，请求会被拒绝。先在上面填一个令牌。"
+                : $"监听 127.0.0.1:{Settings.LocalHttpPort}，只对这台电脑开放；令牌与上面的链接共用。"
             : "已关闭：127.0.0.1 链接一律不响应。";
 
     /// <summary>本机链接，带上当前令牌，直接可复制。</summary>
