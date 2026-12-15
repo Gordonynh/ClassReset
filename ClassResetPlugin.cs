@@ -31,6 +31,12 @@ public class ClassResetPlugin : PluginBase
         services.AddSingleton(_ => new ClassResetService(configFolder));
         services.AddHostedService(sp => sp.GetRequiredService<ClassResetService>());
         services.AddSettingsPage<ResetSettingsPage>();
+
+        // 自动化行动：可在自动化设置页里手动运行，也可被任意触发器调用。
+        // 默认加进「添加行动」菜单，省得用户每次都要翻找。
+        services.AddAction<RunResetAction>();
+        services.AddAction<PreviewResetAction>();
+        services.AddAction<CaptureBaselineAction>();
     }
 
     /// <summary>

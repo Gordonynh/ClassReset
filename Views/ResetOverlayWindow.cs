@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Avalonia;
 using Avalonia.Animation;
 using Avalonia.Animation.Easings;
@@ -7,6 +8,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using ClassIsland.ClassReset.Interop;
 using ClassIsland.ClassReset.Models;
@@ -43,7 +45,14 @@ internal class ResetOverlayWindow : Window
     private const int FieldRevealMs = 950;
     private const int FieldCollapseMs = 700;
 
+    /// <summary>主窗口（负责倒计时和回调）。其它屏幕上的窗口只做显示。</summary>
     private static ResetOverlayWindow? _instance;
+
+    /// <summary>所有屏幕上的窗口。多屏时副屏窗口没有自己的计时器，跟着主窗口走。</summary>
+    private static readonly List<ResetOverlayWindow> _all = [];
+
+    private readonly bool _isPrimary;
+    private readonly Screen? _screen;
 
     private readonly Panel _shroud;
     private readonly StackPanel _countdownBody;
@@ -66,7 +75,7 @@ internal class ResetOverlayWindow : Window
     private IDisposable? _exclusive;
 
     /// <summary>当前是否有遮罩开着。</summary>
-    public static bool IsOpen => _instance is { _settled: false } or { _executing: true };
+    public static bool IsOpen => _all.Any(x => x is { _settled: false } or { _executing: true });
 
     /// <summary>
     /// 显示倒计时遮罩。
@@ -80,27 +89,80 @@ internal class ResetOverlayWindow : Window
         Action<ResetOverlayWindow> onConfirmed, Action onCancelled)
     {
         CloseCurrent();
-        var window = new ResetOverlayWindow(title, seconds, hint, onConfirmed, onCancelled);
-        _instance = window;
-        window.Show();
-        window.Activate();
+
+        // 先建主窗口（screen 传 null = 自动放到它所在的屏），再从它身上读到屏幕列表。
+        // Avalonia 11 的 Screens 是 Window 上的实例属性，静态上下文里拿不到。
+        var primary = new ResetOverlayWindow(title, seconds, hint, onConfirmed, onCancelled,
+            isPrimary: true, screen: null);
+        _all.Add(primary);
+        _instance = primary;
+        primary.Show();
+
+        // 多屏：其余屏幕各盖一层。只让主窗口跑计时器和回调，副屏窗口跟着同步。
+        // 教室双屏时只盖主屏，学生还能在副屏上操作——这正是多屏遮罩要解决的。
+        if (ResetSettings.Current.OverlayAllScreens)
+        {
+            var primaryScreen = primary.Screens.ScreenFromWindow(primary);
+            foreach (var screen in primary.Screens.All.Where(IsUsable))
+            {
+                if (primaryScreen is not null && screen.Equals(primaryScreen))
+                {
+                    continue;
+                }
+
+                var mirror = new ResetOverlayWindow(title, seconds, hint, onConfirmed, onCancelled,
+                    isPrimary: false, screen);
+                _all.Add(mirror);
+                mirror.Show();
+            }
+        }
+
+        primary.Activate();
+    }
+
+    private static bool IsUsable(Screen screen)
+    {
+        try
+        {
+            return screen.Bounds.Width > 0 && screen.Bounds.Height > 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>强行收掉遮罩（按取消处理）。执行阶段不受影响。</summary>
     public static void CloseCurrent()
     {
-        if (_instance is { _executing: false })
+        var primary = _instance;
+        var pending = _all.Where(x => !x._executing).ToList();
+        if (pending.Count == 0)
         {
-            _instance.Settle(confirmed: false);
+            return;
+        }
+
+        foreach (var window in pending)
+        {
+            window.Settle(confirmed: false);
+        }
+
+        // 和原来一样照发取消回调：宿主靠它分辨「被关机接管」和「人点的取消」。
+        if (primary is not null)
+        {
+            Dispatcher.UIThread.Post(primary._onCancelled);
         }
     }
 
     private ResetOverlayWindow(string title, int seconds, string hint,
-        Action<ResetOverlayWindow> onConfirmed, Action onCancelled)
+        Action<ResetOverlayWindow> onConfirmed, Action onCancelled,
+        bool isPrimary, Screen? screen)
     {
         _remaining = Math.Max(0, seconds);
         _onConfirmed = onConfirmed;
         _onCancelled = onCancelled;
+        _isPrimary = isPrimary;
+        _screen = screen;
 
         SystemDecorations = SystemDecorations.None;
         Background = null;
@@ -227,28 +289,43 @@ internal class ResetOverlayWindow : Window
         _tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _tick.Tick += (_, _) =>
         {
-            _remaining--;
-            if (_remaining <= 0)
+            if (!_isPrimary)
             {
-                Settle(confirmed: true);
                 return;
             }
 
-            UpdateCountdown();
+            _remaining--;
+            if (_remaining <= 0)
+            {
+                SettleAll(confirmed: true);
+                return;
+            }
+
+            foreach (var window in _all)
+            {
+                window.UpdateCountdown(_remaining);
+            }
         };
 
         // 倒计时期间点哪儿都算取消，按键也算。执行阶段这两个处理器会自己让路。
-        PointerPressed += (_, _) => Settle(confirmed: false);
-        KeyDown += (_, _) => Settle(confirmed: false);
+        // 任何一个屏幕被点到都算取消——副屏也要能拦住。
+        PointerPressed += (_, _) => SettleAll(confirmed: false);
+        KeyDown += (_, _) => SettleAll(confirmed: false);
     }
 
-    private void UpdateCountdown() => _countdownText.Text = $"{_remaining}";
+    private void UpdateCountdown() => UpdateCountdown(_remaining);
+
+    private void UpdateCountdown(int remaining)
+    {
+        _remaining = remaining;
+        _countdownText.Text = $"{remaining}";
+    }
 
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
 
-        var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+        var screen = _screen ?? Screens.ScreenFromWindow(this) ?? Screens.Primary;
         if (screen is not null)
         {
             Position = screen.Bounds.Position;
@@ -277,6 +354,12 @@ internal class ResetOverlayWindow : Window
         };
         textDelay.Start();
 
+        if (!_isPrimary)
+        {
+            // 副屏窗口只显示，不计时、不回调。
+            return;
+        }
+
         if (_remaining <= 0)
         {
             // 不倒计时的科目：灰色淡入之后直接进执行阶段。
@@ -284,7 +367,7 @@ internal class ResetOverlayWindow : Window
             straight.Tick += (_, _) =>
             {
                 straight.Stop();
-                Settle(confirmed: true);
+                SettleAll(confirmed: true);
             };
             straight.Start();
             return;
@@ -307,20 +390,52 @@ internal class ResetOverlayWindow : Window
         if (!confirmed)
         {
             CloseForGood();
-            Dispatcher.UIThread.Post(_onCancelled);
             return;
         }
 
         // 确认执行：不关窗，原地切到阶段二。
         _countdownBody.Opacity = 0;
         _countdownBody.IsVisible = false;
-        Dispatcher.UIThread.Post(() => _onConfirmed(this));
+    }
+
+    /// <summary>在主窗口上结算，并把结果广播给所有屏幕。</summary>
+    private static void SettleAll(bool confirmed)
+    {
+        // 先记下回调——Settle 里 cancel 会把窗口关掉、_instance 清空。
+        var primary = _instance;
+        foreach (var window in _all.ToList())
+        {
+            window.Settle(confirmed);
+        }
+
+        if (primary is null)
+        {
+            return;
+        }
+
+        if (!confirmed)
+        {
+            Dispatcher.UIThread.Post(primary._onCancelled);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => primary._onConfirmed(primary));
+        }
     }
 
     #region 阶段二
 
     /// <summary>切到执行阶段：像素场覆盖全屏，列出要做的步骤。</summary>
     public void BeginExecution(IReadOnlyList<string> stepNames)
+    {
+        // 对所有屏幕上的窗口生效。SetStep/FinishExecution 同理。
+        foreach (var window in _all.ToList())
+        {
+            window.BeginExecutionLocal(stepNames);
+        }
+    }
+
+    private void BeginExecutionLocal(IReadOnlyList<string> stepNames)
     {
         _executing = true;
 
@@ -356,14 +471,25 @@ internal class ResetOverlayWindow : Window
     /// <summary>更新某一步的状态。</summary>
     public void SetStep(int index, ResetStepState state, string? detail = null)
     {
-        if (index >= 0 && index < _rows.Count)
+        foreach (var window in _all.ToList())
         {
-            _rows[index].Update(state, detail);
+            if (index >= 0 && index < window._rows.Count)
+            {
+                window._rows[index].Update(state, detail);
+            }
         }
     }
 
     /// <summary>全部做完：停一下让人看清结果，然后让像素场从右往左流走并关窗。</summary>
     public void FinishExecution(string summary)
+    {
+        foreach (var window in _all.ToList())
+        {
+            window.FinishExecutionLocal(summary);
+        }
+    }
+
+    private void FinishExecutionLocal(string summary)
     {
         _executionTitle.Text = summary;
 
@@ -395,6 +521,7 @@ internal class ResetOverlayWindow : Window
         _tick.Stop();
         _settled = true;
         _executing = false;
+        _all.Remove(this);
         if (ReferenceEquals(_instance, this))
         {
             _instance = null;

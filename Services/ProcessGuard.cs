@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using ClassIsland.ClassReset.Interop;
+using ClassIsland.ClassReset.Models;
 
 namespace ClassIsland.ClassReset.Services;
 
@@ -72,9 +74,10 @@ internal static class ProcessGuard
     /// 这个进程是否绝对不能结束。
     /// </summary>
     /// <param name="process">要判断的进程。</param>
-    /// <param name="extraAllowList">用户在设置里额外加的白名单（进程名，不含 .exe）。</param>
+    /// <param name="whiteList">用户在设置里加的白名单规则（已解析）。</param>
     /// <param name="reason">命中原因，用于写日志和在界面上解释。</param>
-    public static bool IsProtected(Process process, IEnumerable<string>? extraAllowList, out string reason)
+    public static bool IsProtected(Process process, IReadOnlyList<ProcessWhitelistEntry>? whiteList,
+        out string reason)
     {
         reason = string.Empty;
 
@@ -114,13 +117,17 @@ internal static class ProcessGuard
             return true;
         }
 
-        // 4. 用户白名单
-        if (extraAllowList is not null &&
-            extraAllowList.Any(x => !string.IsNullOrWhiteSpace(x) &&
-                                    string.Equals(x.Trim(), name, StringComparison.OrdinalIgnoreCase)))
+        // 4. 用户白名单（进程名 / 可执行文件路径；标题要看窗口，在 IsWhitelistedWindow 里判）
+        if (whiteList is not null)
         {
-            reason = $"{name} 在用户白名单里";
-            return true;
+            foreach (var rule in whiteList)
+            {
+                if (rule.Matches(name, null, path))
+                {
+                    reason = $"{name} 命中用户白名单（{rule}）";
+                    return true;
+                }
+            }
         }
 
         // 5. 路径在 Windows 目录下 = 系统自带
@@ -145,6 +152,49 @@ internal static class ProcessGuard
     }
 
     /// <summary>
+    /// 一个任务栏窗口是否命中用户白名单。用于把白名单程序从「需要收拾」的判定里排除。
+    /// </summary>
+    /// <remarks>
+    /// 和 <see cref="IsProtected"/> 的区别：这里能拿到窗口标题，所以「标题:」规则也生效。
+    /// 可执行文件路径只在真有「路径:」规则时才去读——读别的进程路径要走一次 OpenProcess，
+    /// 没必要每次判定都付这个开销。
+    /// </remarks>
+    public static bool IsWhitelistedWindow(TaskbarWindow window,
+        IReadOnlyList<ProcessWhitelistEntry>? whiteList, out string reason)
+    {
+        reason = string.Empty;
+        if (whiteList is null || whiteList.Count == 0)
+        {
+            return false;
+        }
+
+        string? path = null;
+        if (whiteList.Any(x => x.Mode == WhitelistMatchMode.ExecutablePath))
+        {
+            try
+            {
+                using var process = Process.GetProcessById(window.ProcessId);
+                path = SafeGetPath(process);
+            }
+            catch (Exception)
+            {
+                // 进程可能刚好退出了，按拿不到路径处理。
+            }
+        }
+
+        foreach (var rule in whiteList)
+        {
+            if (rule.Matches(window.ProcessName, window.Title, path))
+            {
+                reason = rule.ToString();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// 这个进程的子孙进程里有没有不能结束的。
     /// </summary>
     /// <remarks>
@@ -154,8 +204,8 @@ internal static class ProcessGuard
     /// <para/>
     /// 父进程号可能已被复用，查出来的「子孙」偏多不偏少——只会让结果更保守。
     /// </remarks>
-    public static bool HasProtectedDescendant(Process process, IEnumerable<string>? extraAllowList,
-        out string reason)
+    public static bool HasProtectedDescendant(Process process,
+        IReadOnlyList<ProcessWhitelistEntry>? whiteList, out string reason)
     {
         reason = string.Empty;
 
@@ -171,7 +221,6 @@ internal static class ProcessGuard
             return true;
         }
 
-        var allow = extraAllowList as IList<string> ?? extraAllowList?.ToList();
         var visited = new HashSet<int> { process.Id };
         var queue = new Queue<int>();
         queue.Enqueue(process.Id);
@@ -205,7 +254,7 @@ internal static class ProcessGuard
 
                 using (child)
                 {
-                    if (IsProtected(child, allow, out var childReason))
+                    if (IsProtected(child, whiteList, out var childReason))
                     {
                         reason = childReason;
                         return true;
