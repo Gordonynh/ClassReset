@@ -339,7 +339,7 @@ internal static class ProcessGuard
         }
 
         var segments = executablePath.Split(
-            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/'],
+            new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/' },
             StringSplitOptions.RemoveEmptyEntries);
 
         // 最后一段是文件名本身，不参与目录匹配。

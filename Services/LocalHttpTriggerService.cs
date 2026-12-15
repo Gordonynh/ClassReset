@@ -152,7 +152,7 @@ internal sealed class LocalHttpTriggerService : IDisposable
 
                 var head = text.ToString();
                 var firstLine = head.Split('\n')[0].Trim('\r', ' ');
-                var fields = firstLine.Split([' '], StringSplitOptions.RemoveEmptyEntries);
+                var fields = firstLine.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
                 var target = fields.Length >= 2 ? fields[1] : "/";
                 var question = target.IndexOf('?');
                 var command = (question < 0 ? target : target[..question]).TrimStart('/').Trim();

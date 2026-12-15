@@ -87,7 +87,7 @@ public sealed class SubjectActionEntry
         else
         {
             actions = [];
-            foreach (var token in body.Split([',', '，', '+', '、'], StringSplitOptions.RemoveEmptyEntries))
+            foreach (var token in body.Split(new[] { ',', '，', '+', '、' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 var key = token.Trim();
                 var found = Keys.FirstOrDefault(x =>

@@ -253,7 +253,7 @@ public sealed class NoResetPeriodEntry
                 return false;
             }
 
-            var range = body.Split(['至', '到', '-', '~'], StringSplitOptions.RemoveEmptyEntries);
+            var range = body.Split(new[] { '至', '到', '-', '~' }, StringSplitOptions.RemoveEmptyEntries);
             if (range.Length == 2 && DayNumber(range[0]) is { } a && DayNumber(range[1]) is { } b)
             {
                 for (var d = a; d <= b; d++)
