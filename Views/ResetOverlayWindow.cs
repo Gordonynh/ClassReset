@@ -142,13 +142,15 @@ internal class ResetOverlayWindow : Window
             return;
         }
 
+        var settledAny = false;
         foreach (var window in pending)
         {
-            window.Settle(confirmed: false);
+            settledAny |= window.Settle(confirmed: false);
         }
 
         // 和原来一样照发取消回调：宿主靠它分辨「被关机接管」和「人点的取消」。
-        if (primary is not null)
+        // 但只在这一次真的收掉了倒计时才发，已经结算过的不重复报取消。
+        if (primary is not null && settledAny)
         {
             Dispatcher.UIThread.Post(primary._onCancelled);
         }
@@ -377,11 +379,12 @@ internal class ResetOverlayWindow : Window
     }
 
     /// <summary>结束倒计时阶段。<paramref name="confirmed"/> 为 true 表示没人拦、该执行了。</summary>
-    private void Settle(bool confirmed)
+    /// <returns>这一次真的结算了返回 true；早已结算或已在执行阶段返回 false。</returns>
+    private bool Settle(bool confirmed)
     {
         if (_settled || _executing)
         {
-            return;
+            return false;
         }
 
         _settled = true;
@@ -390,12 +393,13 @@ internal class ResetOverlayWindow : Window
         if (!confirmed)
         {
             CloseForGood();
-            return;
+            return true;
         }
 
         // 确认执行：不关窗，原地切到阶段二。
         _countdownBody.Opacity = 0;
         _countdownBody.IsVisible = false;
+        return true;
     }
 
     /// <summary>在主窗口上结算，并把结果广播给所有屏幕。</summary>
@@ -403,12 +407,15 @@ internal class ResetOverlayWindow : Window
     {
         // 先记下回调——Settle 里 cancel 会把窗口关掉、_instance 清空。
         var primary = _instance;
+        var settledAny = false;
         foreach (var window in _all.ToList())
         {
-            window.Settle(confirmed);
+            settledAny |= window.Settle(confirmed);
         }
 
-        if (primary is null)
+        // 已经结算过（比如倒计时走完进了执行阶段后又点了一下屏幕、按了个键），
+        // 不能再发一次回调：否则执行中途会冒出一个「取消」，宿主当成人点了取消再去重试。
+        if (primary is null || !settledAny)
         {
             return;
         }

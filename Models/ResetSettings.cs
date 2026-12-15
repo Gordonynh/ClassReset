@@ -487,6 +487,8 @@ public partial class ResetSettings : ObservableObject
             Current.MigrateLegacyAcrossTime();
             Current.MigrateLegacyWhitelist();
             Current.MigrateLegacyCleanMode();
+            // 换了新对象就要重新挂「改了就存盘」，否则导入之后在设置页改的东西重启就丢。
+            Current.PropertyChanged += (_, _) => Current.Save();
             Current.Save();
             return null;
         }

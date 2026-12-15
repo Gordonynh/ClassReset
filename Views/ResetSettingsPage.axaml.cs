@@ -765,6 +765,8 @@ public partial class ResetSettingsPage : SettingsPageBase, INotifyPropertyChange
         if (error is null)
         {
             _service?.RecordExternal($"已导入设置：{path}");
+            // 导入换了一个新的设置对象，状态灯的刷新也要挂到新对象上。
+            Settings.PropertyChanged += (_, _) => RefreshLight();
             Refresh();
         }
         else
